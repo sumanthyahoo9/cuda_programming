@@ -10,3 +10,5 @@ occupancy
 vector_add
 mixed_precision
 warp_programming
+# Data files
+/data

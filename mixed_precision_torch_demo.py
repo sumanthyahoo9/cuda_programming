@@ -1,177 +1,125 @@
-# mixed_precision_pytorch_demo.py
+"""
+Mixed precision example
+"""
 import torch
 import torch.nn as nn
+import torchvision
+import torchvision.transforms as transforms
+from torch.utils.data import DataLoader
+from torch.cuda.amp import autocast, GradScaler
 import time
+from model import CIFAR10_CNN
 
-def benchmark_model(model, input_data, use_amp=False, num_runs=100):
-    """Benchmark model with/without mixed precision"""
-    model.eval()
-    
-    # Warmup
-    with torch.no_grad():
-        for _ in range(10):
-            if use_amp:
-                with torch.cuda.amp.autocast():
-                    _ = model(input_data)
-            else:
-                _ = model(input_data)
-    
-    torch.cuda.synchronize()
-    
-    # Actual benchmark
-    start = time.time()
-    with torch.no_grad():
-        for _ in range(num_runs):
-            if use_amp:
-                with torch.cuda.amp.autocast():
-                    output = model(input_data)
-            else:
-                output = model(input_data)
-    torch.cuda.synchronize()
-    end = time.time()
-    
-    avg_time = (end - start) / num_runs * 1000  # Convert to ms
-    return avg_time
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+BATCH_SIZE = 128
+EPOCHS = 3
 
-# Create a realistic model (similar to transformer block)
-class SimpleTransformerBlock(nn.Module):
-    def __init__(self, dim=512, hidden_dim=2048):
-        super().__init__()
-        self.attention = nn.Linear(dim, dim * 3)  # Q, K, V
-        self.ffn = nn.Sequential(
-            nn.Linear(dim, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, dim)
-        )
-        self.norm1 = nn.LayerNorm(dim)
-        self.norm2 = nn.LayerNorm(dim)
-    
-    def forward(self, x):
-        # Self-attention (simplified)
-        qkv = self.attention(x)
-        attn_out = qkv.mean(dim=-1, keepdim=True).expand_as(x)
-        x = self.norm1(x + attn_out)
-        
-        # FFN
-        ffn_out = self.ffn(x)
-        x = self.norm2(x + ffn_out)
-        return x
+# Data
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+])
+trainloader = DataLoader(
+    torchvision.datasets.CIFAR10(
+        root='./data', train=True, download=False, transform=transform
+    ),
+    batch_size=BATCH_SIZE, shuffle=True,
+    num_workers=4, pin_memory=True
+)
 
-def main():
-    print("=== PyTorch Mixed Precision Verification ===\n")
-    
-    # Check GPU
-    if not torch.cuda.is_available():
-        print("❌ CUDA not available!")
-        return
-    
-    device = torch.device('cuda')
-    print(f"Device: {torch.cuda.get_device_name(0)}")
-    print(f"CUDA Version: {torch.version.cuda}\n")
-    
-    # Create model and data
-    model = SimpleTransformerBlock(dim=512, hidden_dim=2048).to(device)
-    
-    # Realistic batch size for training
-    batch_size = 32
-    seq_len = 128
-    input_data = torch.randn(batch_size, seq_len, 512, device=device)
-    
-    print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
-    print(f"Input shape: {input_data.shape}")
-    print(f"Input size: {input_data.element_size() * input_data.nelement() / 1e6:.1f} MB\n")
-    
-    # Benchmark FP32
-    print("⏱️  Benchmarking FP32 (100 iterations)...")
-    time_fp32 = benchmark_model(model, input_data, use_amp=False)
-    
-    # Benchmark Mixed Precision (FP16)
-    print("⏱️  Benchmarking Mixed Precision (100 iterations)...")
-    time_amp = benchmark_model(model, input_data, use_amp=True)
-    
-    # Results
-    print("\n" + "="*50)
-    print("📊 RESULTS:")
-    print("="*50)
-    print(f"FP32 time:          {time_fp32:.3f} ms per iteration")
-    print(f"Mixed Precision:    {time_amp:.3f} ms per iteration")
-    print(f"Speedup:            {time_fp32/time_amp:.2f}x faster")
-    print(f"Time saved:         {time_fp32 - time_amp:.3f} ms per iteration")
-    print("="*50)
-    
-    # Memory comparison
-    print("\n💾 Memory Usage:")
-    
-    # FP32 memory
-    model_fp32 = SimpleTransformerBlock(dim=512, hidden_dim=2048).to(device)
-    input_fp32 = torch.randn(batch_size, seq_len, 512, device=device)
+# Experiment 1: FP32 baseline
+def train_fp32(epochs):
+    """
+    Train in FP32
+    """
+    model = CIFAR10_CNN().to(DEVICE)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    # Reset the peak memory statistics
     torch.cuda.reset_peak_memory_stats()
-    _ = model_fp32(input_fp32)
-    mem_fp32 = torch.cuda.max_memory_allocated() / 1e6
-    
-    # FP16 memory
-    model_fp16 = SimpleTransformerBlock(dim=512, hidden_dim=2048).to(device)
-    input_fp16 = torch.randn(batch_size, seq_len, 512, device=device)
-    torch.cuda.reset_peak_memory_stats()
-    with torch.cuda.amp.autocast():
-        _ = model_fp16(input_fp16)
-    mem_amp = torch.cuda.max_memory_allocated() / 1e6
-    
-    print(f"FP32:               {mem_fp32:.1f} MB")
-    print(f"Mixed Precision:    {mem_amp:.1f} MB")
-    print(f"Memory saved:       {mem_fp32 - mem_amp:.1f} MB ({(1 - mem_amp/mem_fp32)*100:.1f}% reduction)")
-    
-    # Training demonstration
-    print("\n🎯 Training Example with Mixed Precision:")
-    print("-" * 50)
-    
-    model_train = SimpleTransformerBlock(dim=512, hidden_dim=2048).to(device)
-    optimizer = torch.optim.Adam(model_train.parameters(), lr=1e-4)
-    scaler = torch.cuda.amp.GradScaler()
-    
-    # Dummy training loop
-    input_train = torch.randn(8, 64, 512, device=device)
-    target = torch.randn(8, 64, 512, device=device)
-    
-    print("\nTraining WITHOUT Mixed Precision:")
-    start = time.time()
-    for i in range(10):
-        optimizer.zero_grad()
-        output = model_train(input_train)
-        loss = nn.functional.mse_loss(output, target)
-        loss.backward()
-        optimizer.step()
     torch.cuda.synchronize()
-    time_train_fp32 = (time.time() - start) * 1000
-    print(f"  10 iterations: {time_train_fp32:.1f} ms")
-    
-    print("\nTraining WITH Mixed Precision:")
-    model_train = SimpleTransformerBlock(dim=512, hidden_dim=2048).to(device)
-    optimizer = torch.optim.Adam(model_train.parameters(), lr=1e-4)
-    scaler = torch.cuda.amp.GradScaler()
-    
-    start = time.time()
-    for i in range(10):
+    t0 = time.time()
+    model.train()
+    for epoch in range(epochs):
+        total_loss = 0.0
+        for inputs, labels in trainloader:
+            inputs, labels = inputs.to(DEVICE), labels.to(DEVICE)
+            # make the gradients zero
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+            print(f"  [FP32] Epoch {epoch+1}: Loss={total_loss/len(trainloader):.4f}")
+    torch.cuda.synchronize()
+    elapsed_time = time.time() - t0
+    peak_mem = torch.cuda.max_memory_allocated() / 1e6
+    return elapsed_time, peak_mem
+
+# Experiment 2: Mixed precision
+def train_amp(epochs):
+    model     = CIFAR10_CNN().to(DEVICE)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    scaler    = GradScaler()
+    # Reset the memory
+    torch.cuda.reset_accumulated_memory_stats()
+    torch.cuda.synchronize()
+    t0 = time.time()
+
+    model.train()
+    for epoch in range(epochs):
+        total_loss = 0.0
+        for inputs, labels in trainloader:
+            inputs, labels = inputs.to(DEVICE), labels.to(DEVICE)
+            optimizer.zero_grad()
+            with autocast():
+                outputs = model(inputs) # Forward pass in FP16
+                loss = criterion(outputs, labels)
+            scaler.scale(loss).backward() # Scaled backward
+            scaler.step(optimizer) # Unscale --> Fp32 update
+            scaler.update()
+            total_loss += loss.item()
+    torch.cuda.synchronize()
+    elapsed_time = time.time() - t0
+    peak_mem = torch.cuda.max_memory_allocated() / 1e6
+    return elapsed_time, peak_mem
+
+# Experiment 3: Inspect GradScaler scale value adapting
+def inspect_scaler():
+    model = CIFAR10_CNN().to(DEVICE)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    scaler = GradScaler()
+
+    print("\nGradscaler scale value across 5 batches")
+    model.train()
+    for i, (inputs, labels) in enumerate(trainloader):
+        if i == 5:
+            break
+        inputs, labels = inputs.to(DEVICE), labels.to(DEVICE)
         optimizer.zero_grad()
-        
-        # Mixed precision forward and backward
-        with torch.cuda.amp.autocast():
-            output = model_train(input_train)
-            loss = nn.functional.mse_loss(output, target)
-        
-        # Scaled backward pass
-        scaler.scale(loss).backward()
+        with autocast():
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+        scaler.scale(loss).backward() # Scale backwards the loss value
         scaler.step(optimizer)
         scaler.update()
-    torch.cuda.synchronize()
-    time_train_amp = (time.time() - start) * 1000
-    print(f"  10 iterations: {time_train_amp:.1f} ms")
-    print(f"  Training speedup: {time_train_fp32/time_train_amp:.2f}x faster!")
-    
-    print("\n✅ Mixed precision VERIFIED!")
-    print("   - Faster training/inference")
-    print("   - Lower memory usage")
-    print("   - Automatic with PyTorch AMP")
+        print(f"  Batch {i+1}: scale={scaler.get_scale():.1f}")
 
-if __name__ == "__main__":
-    main()
+# Run the experiments
+print("FP32 training")
+fp32_time, fp32_mem = train_fp32(EPOCHS)
+
+print("\nAMP Training")
+amp_time, amp_mem = train_amp(EPOCHS)
+
+print("\nResults comparison")
+print(f"\n FP32 time: {fp32_time}s | Peak VRAM: {fp32_mem} MB")
+print(f"\n Mixed precision time: {amp_time}s | Peak VRAM: {amp_mem} MB")
+print(f"Memory reduction: {(fp32_mem - amp_mem) * 100 / fp32_mem}")
+print(f"Speedup: {fp32_time/amp_time}")
+
+print("\n GradScaler behaviour")
+inspect_scaler()
